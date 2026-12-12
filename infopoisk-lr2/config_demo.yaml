@@ -1,0 +1,20 @@
+# Короткий прогон для защиты: мало страниц, переобход через 45 секунд.
+db:
+  driver: sqlite
+  path: data/crawler.db
+
+logic:
+  delay: 0.8
+  max_pages: 24
+  max_depth: 2
+  recrawl_every_sec: 45
+  dashboard_port: 8765
+  user_agent: "MaiIrCrawler/1.0 (student lab, MAI IR)"
+
+robots:
+  - name: championat
+    start_url: https://www.championat.com/
+    domain: www.championat.com
+  - name: sports
+    start_url: https://www.sports.ru/
+    domain: www.sports.ru

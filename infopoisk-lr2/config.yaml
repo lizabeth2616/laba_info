@@ -1,0 +1,19 @@
+db:
+  driver: sqlite
+  path: data/crawler.db
+
+logic:
+  delay: 1.0
+  max_pages: 50000
+  max_depth: 2
+  recrawl_every_sec: 3600
+  dashboard_port: 8765
+  user_agent: "MaiIrCrawler/1.0 (student lab, MAI IR)"
+
+robots:
+  - name: championat
+    start_url: https://www.championat.com/
+    domain: www.championat.com
+  - name: sports
+    start_url: https://www.sports.ru/
+    domain: www.sports.ru
