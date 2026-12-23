@@ -1,6 +1,7 @@
 db:
-  driver: sqlite
-  path: data/crawler.db
+  driver: mongodb
+  uri: mongodb://127.0.0.1:27017
+  name: infopoisk
 
 logic:
   delay: 1.0

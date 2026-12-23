@@ -1,7 +1,8 @@
 # Короткий прогон для защиты: мало страниц, переобход через 45 секунд.
 db:
-  driver: sqlite
-  path: data/crawler.db
+  driver: mongodb
+  uri: mongodb://127.0.0.1:27017
+  name: infopoisk
 
 logic:
   delay: 0.8
