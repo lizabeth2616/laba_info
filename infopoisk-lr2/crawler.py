@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Поисковый робот. Единственный аргумент — путь к YAML-конфигу."""
+"""Поисковый робот. Единственный аргумент — путь к YAML-конфигу.
+
+Документы и очередь лежат в MongoDB.
+"""
 
 import hashlib
 import json
 import signal
-import sqlite3
 import sys
 import threading
 import time
@@ -15,6 +17,7 @@ from urllib.parse import urldefrag, urljoin, urlparse
 import requests
 import yaml
 from bs4 import BeautifulSoup
+from pymongo import MongoClient
 
 SKIP_EXT = (
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".ico",
@@ -23,7 +26,6 @@ SKIP_EXT = (
 
 STOP = threading.Event()
 LOCK = threading.Lock()
-DB_LOCK = threading.Lock()
 STATE = {}
 
 
@@ -51,136 +53,146 @@ def normalize(url, domain):
     return f"{parsed.scheme}://{host}{path}"
 
 
-def connect(path):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path, timeout=30, check_same_thread=False)
-    db.execute("PRAGMA journal_mode=WAL")
-    db.execute("""
-        CREATE TABLE IF NOT EXISTS documents (
-            url TEXT PRIMARY KEY,
-            html TEXT NOT NULL,
-            source TEXT NOT NULL,
-            crawled_at INTEGER NOT NULL,
-            content_hash TEXT NOT NULL,
-            last_checked_at INTEGER NOT NULL,
-            title TEXT
+class Store:
+    """Документы и очередь в MongoDB. url — ключ документа."""
+
+    def __init__(self, client, db_name):
+        self.db = client[db_name]
+        self.docs = self.db["documents"]
+        self.queue = self.db["queue"]
+        self.docs.create_index("source")
+        self.queue.create_index([("robot", 1), ("status", 1)])
+        # Прерванная страница снова становится следующей.
+        self.queue.update_many({"status": "inflight"}, {"$set": {"status": "pending"}})
+
+    def seed(self, robot):
+        url = normalize(robot["start_url"], robot["domain"])
+        if not url:
+            return
+        self.queue.update_one(
+            {"_id": url},
+            {"$setOnInsert": {
+                "robot": robot["name"],
+                "depth": 0,
+                "status": "pending",
+                "recrawl": 0,
+            }},
+            upsert=True,
         )
-    """)
-    db.execute("""
-        CREATE TABLE IF NOT EXISTS queue (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            robot TEXT NOT NULL,
-            url TEXT NOT NULL UNIQUE,
-            depth INTEGER NOT NULL,
-            status TEXT NOT NULL,
-            recrawl INTEGER NOT NULL DEFAULT 0
-        )
-    """)
-    # Прерванная страница снова становится следующей.
-    db.execute("UPDATE queue SET status='pending' WHERE status='inflight'")
-    db.commit()
-    return db
 
-
-def seed(db, robot):
-    url = normalize(robot["start_url"], robot["domain"])
-    if not url:
-        return
-    with DB_LOCK:
-        db.execute(
-            "INSERT OR IGNORE INTO queue(robot, url, depth, status, recrawl) VALUES(?,?,?,?,0)",
-            (robot["name"], url, 0, "pending"),
-        )
-        db.commit()
-
-
-def claim(db, robot_name, only_recrawl=False):
-    with DB_LOCK:
-        db.execute("BEGIN IMMEDIATE")
-        sql = "SELECT id, url, depth, recrawl FROM queue WHERE robot=? AND status='pending'"
+    def claim(self, robot_name, only_recrawl=False):
+        query = {"robot": robot_name, "status": "pending"}
         if only_recrawl:
-            sql += " AND recrawl=1"
-        sql += " ORDER BY id LIMIT 1"
-        row = db.execute(sql, (robot_name,)).fetchone()
-        if not row:
-            db.commit()
+            query["recrawl"] = 1
+        doc = self.queue.find_one(query, sort=[("_id", 1)])
+        if not doc:
             return None
-        db.execute("UPDATE queue SET status='inflight' WHERE id=?", (row[0],))
-        db.commit()
-        return {"id": row[0], "url": row[1], "depth": row[2], "recrawl": row[3]}
-
-
-def finish(db, job_id, status):
-    with DB_LOCK:
-        db.execute("UPDATE queue SET status=? WHERE id=?", (status, job_id))
-        db.commit()
-
-
-def enqueue(db, robot_name, urls, depth):
-    with DB_LOCK:
-        for url in urls:
-            db.execute(
-                "INSERT OR IGNORE INTO queue(robot, url, depth, status, recrawl) VALUES(?,?,?,?,0)",
-                (robot_name, url, depth, "pending"),
-            )
-        db.commit()
-
-
-def schedule_recrawl(db, robot_name, older_than):
-    with DB_LOCK:
-        rows = db.execute(
-            """
-            SELECT d.url FROM documents d
-            WHERE d.source=? AND d.last_checked_at < ?
-              AND d.url NOT IN (SELECT url FROM queue WHERE status IN ('pending','inflight'))
-            ORDER BY d.last_checked_at
-            LIMIT 1
-            """,
-            (robot_name, older_than),
-        ).fetchall()
-        for (url,) in rows:
-            db.execute(
-                """
-                INSERT INTO queue(robot, url, depth, status, recrawl) VALUES(?,?,0,'pending',1)
-                ON CONFLICT(url) DO UPDATE SET status='pending', recrawl=1
-                WHERE queue.status='done'
-                """,
-                (robot_name, url),
-            )
-        db.commit()
-
-
-def save_document(db, url, html, source, title):
-    digest = hashlib.sha256(html.encode("utf-8", "replace")).hexdigest()
-    now = int(time.time())
-    with DB_LOCK:
-        row = db.execute("SELECT content_hash FROM documents WHERE url=?", (url,)).fetchone()
-        if row is None:
-            db.execute(
-                "INSERT INTO documents(url, html, source, crawled_at, content_hash, last_checked_at, title) VALUES(?,?,?,?,?,?,?)",
-                (url, html, source, now, digest, now, title),
-            )
-            db.commit()
-            return "new"
-        if row[0] == digest:
-            db.execute("UPDATE documents SET last_checked_at=? WHERE url=?", (now, url))
-            db.commit()
-            return "same"
-        db.execute(
-            "UPDATE documents SET html=?, crawled_at=?, content_hash=?, last_checked_at=?, title=? WHERE url=?",
-            (html, now, digest, now, title, url),
+        updated = self.queue.update_one(
+            {"_id": doc["_id"], "status": "pending"},
+            {"$set": {"status": "inflight"}},
         )
-        db.commit()
+        if updated.modified_count != 1:
+            return None
+        return {
+            "id": doc["_id"],
+            "url": doc["_id"],
+            "depth": doc["depth"],
+            "recrawl": doc.get("recrawl", 0),
+        }
+
+    def finish(self, job_id, status):
+        self.queue.update_one({"_id": job_id}, {"$set": {"status": status}})
+
+    def enqueue(self, robot_name, urls, depth):
+        for url in urls:
+            self.queue.update_one(
+                {"_id": url},
+                {"$setOnInsert": {
+                    "robot": robot_name,
+                    "depth": depth,
+                    "status": "pending",
+                    "recrawl": 0,
+                }},
+                upsert=True,
+            )
+
+    def schedule_recrawl(self, robot_name, older_than):
+        rows = self.docs.find(
+            {"source": robot_name, "last_checked_at": {"$lt": older_than}}
+        ).sort("last_checked_at", 1).limit(1)
+        for row in rows:
+            url = row["_id"]
+            active = self.queue.find_one(
+                {"_id": url, "status": {"$in": ["pending", "inflight"]}}
+            )
+            if active:
+                continue
+            self.queue.update_one(
+                {"_id": url},
+                {"$set": {
+                    "robot": robot_name,
+                    "depth": 0,
+                    "status": "pending",
+                    "recrawl": 1,
+                }},
+                upsert=True,
+            )
+
+    def save_document(self, url, html, source, title):
+        digest = hashlib.sha256(html.encode("utf-8", "replace")).hexdigest()
+        now = int(time.time())
+        row = self.docs.find_one({"_id": url})
+        if row is None:
+            self.docs.insert_one({
+                "_id": url,
+                "url": url,
+                "html": html,
+                "source": source,
+                "crawled_at": now,
+                "content_hash": digest,
+                "last_checked_at": now,
+                "title": title,
+            })
+            return "new"
+        if row["content_hash"] == digest:
+            self.docs.update_one({"_id": url}, {"$set": {"last_checked_at": now}})
+            return "same"
+        self.docs.update_one(
+            {"_id": url},
+            {"$set": {
+                "html": html,
+                "crawled_at": now,
+                "content_hash": digest,
+                "last_checked_at": now,
+                "title": title,
+            }},
+        )
         return "changed"
 
-
-def counts(db, robot_name):
-    with DB_LOCK:
-        docs = db.execute("SELECT COUNT(*) FROM documents WHERE source=?", (robot_name,)).fetchone()[0]
-        pending = db.execute(
-            "SELECT COUNT(*) FROM queue WHERE robot=? AND status='pending'", (robot_name,)
-        ).fetchone()[0]
+    def counts(self, robot_name):
+        docs = self.docs.count_documents({"source": robot_name})
+        pending = self.queue.count_documents({"robot": robot_name, "status": "pending"})
         return docs, pending
+
+    def recent(self, limit=12):
+        return list(self.docs.find().sort("crawled_at", -1).limit(limit))
+
+    def total(self):
+        return self.docs.count_documents({})
+
+
+def connect(uri, db_name):
+    client = MongoClient(uri, serverSelectionTimeoutMS=3000)
+    try:
+        client.admin.command("ping")
+    except Exception as exc:
+        die(
+            "MongoDB не отвечает по адресу "
+            + uri
+            + ". Запусти сервер: brew services start mongodb-community\n"
+            + str(exc)
+        )
+    return Store(client, db_name)
 
 
 def fetch(session, url, timeout):
@@ -233,7 +245,7 @@ def set_state(name, **kwargs):
         STATE[name].update(kwargs)
 
 
-def robot_loop(db, robot, logic):
+def robot_loop(store, robot, logic):
     name = robot["name"]
     domain = robot["domain"]
     delay = float(logic.get("delay", 1))
@@ -244,13 +256,13 @@ def robot_loop(db, robot, logic):
     session.headers["User-Agent"] = logic.get("user_agent", "MaiIrCrawler/1.0")
     set_state(name, status="старт", current_url="", saved=0, updated=0, unchanged=0, errors=0, queue=0)
     while not STOP.is_set():
-        docs, pending = counts(db, name)
+        docs, pending = store.counts(name)
         set_state(name, saved=docs, queue=pending)
-        schedule_recrawl(db, name, int(time.time()) - recrawl_every)
+        store.schedule_recrawl(name, int(time.time()) - recrawl_every)
         only_recrawl = docs >= max_pages
         if only_recrawl:
             set_state(name, status="лимит, только переобход")
-        job = claim(db, name, only_recrawl=only_recrawl)
+        job = store.claim(name, only_recrawl=only_recrawl)
         if not job:
             set_state(name, status="ждёт очередь" if not only_recrawl else "лимит документов", current_url="")
             if STOP.wait(delay):
@@ -259,21 +271,20 @@ def robot_loop(db, robot, logic):
         set_state(name, status="переобход" if job["recrawl"] else "качает", current_url=job["url"])
         html, err = fetch(session, job["url"], timeout=15)
         if STOP.is_set() and html is None:
-            finish(db, job["id"], "pending")
+            store.finish(job["id"], "pending")
             break
         if err:
-            # сетевую ошибку вернём в очередь, постоянный HTTP-код пропускаем
-            finish(db, job["id"], "pending" if not err.startswith("HTTP") else "done")
+            store.finish(job["id"], "pending" if not err.startswith("HTTP") else "done")
             with LOCK:
                 STATE[name]["errors"] = STATE[name].get("errors", 0) + 1
             set_state(name, status=f"повтор: {err}", current_url=job["url"])
             if STOP.wait(delay):
                 break
             continue
-        kind = save_document(db, job["url"], html, name, title_of(html))
-        finish(db, job["id"], "done")
+        kind = store.save_document(job["url"], html, name, title_of(html))
+        store.finish(job["id"], "done")
         if not job["recrawl"]:
-            enqueue(db, name, links_from(html, job["url"], domain, job["depth"], max_depth), job["depth"] + 1)
+            store.enqueue(name, links_from(html, job["url"], domain, job["depth"], max_depth), job["depth"] + 1)
         with LOCK:
             if kind == "changed":
                 STATE[name]["updated"] = STATE[name].get("updated", 0) + 1
@@ -309,7 +320,7 @@ PAGE = """<!DOCTYPE html>
 <body>
 <header>
   <h1>Поисковые роботы</h1>
-  <p class="note">Каждый робот берёт свой следующий URL из базы. Остановка не стирает очередь: следующий запуск продолжает с той же страницы. Уже сохранённая страница перезаписывается только если изменился HTML.</p>
+  <p class="note">Каждый робот берёт свой следующий URL из MongoDB. Остановка не стирает очередь: следующий запуск продолжает с той же страницы. Уже сохранённая страница перезаписывается только если изменился HTML.</p>
 </header>
 <section class="grid" id="cards"></section>
 <table>
@@ -349,7 +360,7 @@ tick(); setInterval(tick, 1000);
 """
 
 
-def make_handler(db):
+def make_handler(store):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             return
@@ -369,16 +380,14 @@ def make_handler(db):
                             "unchanged": item.get("unchanged", 0),
                             "errors": item.get("errors", 0),
                         })
-                with DB_LOCK:
-                    rows = db.execute(
-                        "SELECT source, crawled_at, title, url FROM documents ORDER BY crawled_at DESC LIMIT 12"
-                    ).fetchall()
-                docs = [{
-                    "source": r[0],
-                    "when": time.strftime("%H:%M:%S", time.localtime(r[1])),
-                    "title": r[2] or "",
-                    "url": r[3],
-                } for r in rows]
+                docs = []
+                for row in store.recent():
+                    docs.append({
+                        "source": row.get("source", ""),
+                        "when": time.strftime("%H:%M:%S", time.localtime(row.get("crawled_at", 0))),
+                        "title": row.get("title") or "",
+                        "url": row.get("url") or row["_id"],
+                    })
                 body = json.dumps({"robots": robots, "docs": docs}, ensure_ascii=False).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -406,32 +415,33 @@ def main():
     db_cfg = cfg.get("db") or {}
     logic = cfg.get("logic") or {}
     robots = cfg.get("robots") or []
-    if db_cfg.get("driver", "sqlite") != "sqlite":
-        die("в этой версии db.driver должен быть sqlite")
+    if db_cfg.get("driver") != "mongodb":
+        die("в db.driver должен быть mongodb")
     if not robots:
         die("в конфиге нет robots")
     if "delay" not in logic:
         die("в logic нет delay")
-    db = connect(db_cfg.get("path", "data/crawler.db"))
+    store = connect(db_cfg.get("uri", "mongodb://127.0.0.1:27017"), db_cfg.get("name", "infopoisk"))
     for robot in robots:
-        seed(db, robot)
+        store.seed(robot)
 
     def stop(signum, frame):
-        print("\nостановка. очередь остаётся в базе, следующий запуск продолжит с этой страницы.")
+        print("\nостановка. очередь остаётся в MongoDB, следующий запуск продолжит с этой страницы.")
         STOP.set()
 
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
 
     port = int(logic.get("dashboard_port", 8765))
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(db))
+    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(store))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print(f"роботы на экране: http://127.0.0.1:{port}")
+    print(f"база: {db_cfg.get('name', 'infopoisk')} @ {db_cfg.get('uri', 'mongodb://127.0.0.1:27017')}")
     print(f"задержка: {logic.get('delay')} с, лимит: {logic.get('max_pages', 50000)} документов на робота")
 
     threads = []
     for robot in robots:
-        thread = threading.Thread(target=robot_loop, args=(db, robot, logic), daemon=True)
+        thread = threading.Thread(target=robot_loop, args=(store, robot, logic), daemon=True)
         thread.start()
         threads.append(thread)
     try:
@@ -442,8 +452,7 @@ def main():
         for thread in threads:
             thread.join(timeout=3)
         server.shutdown()
-        total = db.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
-        print(f"в базе документов: {total}")
+        print(f"в базе документов: {store.total()}")
 
 
 if __name__ == "__main__":
