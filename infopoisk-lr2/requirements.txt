@@ -2,5 +2,3 @@ pyyaml
 requests
 beautifulsoup4
 pymongo
-pytest
-mongomock

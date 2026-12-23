@@ -47,11 +47,3 @@ python crawler.py config_demo.yaml
 ```bash
 python crawler.py config.yaml
 ```
-
-## Юнит-тесты
-
-Тесты не поднимают настоящий сервер: MongoDB подменяется mongomock.
-
-```bash
-pytest test_crawler.py -q
-```
