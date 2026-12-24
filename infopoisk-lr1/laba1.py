@@ -15,16 +15,20 @@ STATS = Path("corpus_stats.json")
 TABLE = Path("documents_table.txt")
 
 LENTA_LIMIT = 30000
-GAZETA_LIMIT = 25000
+GAZETA_LIMIT = 15000
 MIN_TEXT = 200
 PREVIEW = 5
 
-# Только явные спортивные слова в заголовке: по тексту «матч» и «лига»
-# ловят слишком много неспортивных заметок.
+# В Gazeta нет рубрики. Заголовок с явным спортивным словом — достаточно.
+# Если в заголовке пусто, нужны хотя бы два разных спортивных слова в тексте,
+# иначе «матч» и «лига» тянут политику и криминал.
 SPORT_WORDS = (
     "спорт", "футбол", "хоккей", "баскетбол", "теннис", "волейбол",
     "чемпионат", "олимпиад", "зенит", "спартак", "цска", "динамо",
     "биатлон", "шайб", "биатлонист", "фигурист", "лыжник",
+    "матч", "лига", "клуб", "игрок", "тренер", "гол", "кубок",
+    "чемпион", "медаль", "олимпийск", "сборн", "стадион",
+    "футболи", "хоккеи", "вратар", "болельщик", "трансфер", "турнир",
 )
 
 
@@ -48,14 +52,24 @@ def download(url, path, label):
     print(f"Скачано: {path}, {path.stat().st_size} байт")
 
 
-def is_sport_title(title):
-    low = (title or "").lower().replace("ё", "е")
-    tokens = re.findall(r"[a-zа-я0-9]+", low)
-    for token in tokens:
-        for word in SPORT_WORDS:
-            if token == word or token.startswith(word):
-                return True
-    return False
+def tokens(text):
+    return set(re.findall(r"[a-zа-я0-9]+", (text or "").lower().replace("ё", "е")))
+
+
+def sport_hits(toks):
+    n = 0
+    for word in SPORT_WORDS:
+        for tok in toks:
+            if tok == word or tok.startswith(word):
+                n += 1
+                break
+    return n
+
+
+def is_sport(title, text):
+    if sport_hits(tokens(title)) >= 1:
+        return True
+    return sport_hits(tokens(text)) >= 2
 
 
 def write_doc(dst, table, preview, counters, source, url, title, text, topic, tags):
@@ -118,10 +132,10 @@ def read_gazeta(dst, table, preview, counters):
             for raw in handle:
                 obj = json.loads(raw)
                 title = obj.get("title") or ""
-                if not is_sport_title(title):
-                    continue
                 text = (obj.get("text") or "").strip()
                 if len(text) < MIN_TEXT:
+                    continue
+                if not is_sport(title, text):
                     continue
                 write_doc(
                     dst, table, preview, counters,

@@ -3,7 +3,7 @@
 Русскоязычные спортивные новости из двух источников:
 
 - Lenta.ru, рубрика «Спорт», выгрузка [yutkin/Lenta.Ru-News-Dataset](https://github.com/yutkin/Lenta.Ru-News-Dataset);
-- Gazeta.ru, спортивные заголовки из выгрузки [IlyaGusev/gazeta](https://github.com/IlyaGusev/gazeta).
+- Gazeta.ru, спортивные статьи из выгрузки [IlyaGusev/gazeta](https://github.com/IlyaGusev/gazeta).
 
 ## Запуск
 
@@ -17,7 +17,7 @@ python3 laba1.py
 
 1. скачивает `lenta-ru-news.csv.gz` и `gazeta_jsonl_v2.tar.gz`, если их ещё нет;
 2. берёт до 30 000 статей Lenta.ru рубрики «Спорт» с текстом длиннее 200 символов;
-3. берёт статьи Gazeta.ru, в заголовке которых есть спортивное слово, с тем же порогом длины;
+3. берёт до 15 000 статей Gazeta.ru: спортивное слово в заголовке или хотя бы два разных спортивных слова в тексте, тот же порог длины;
 4. пишет общий `corpus.jsonl` с полем `source`, `corpus_stats.json` и `documents_table.txt`;
 5. печатает число документов по каждому источнику и первые документы каждого.
 
