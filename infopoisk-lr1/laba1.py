@@ -1,9 +1,11 @@
 import csv
 import gzip
+import html
 import json
 import re
 import urllib.parse
 import urllib.request
+from html.parser import HTMLParser
 from pathlib import Path
 
 LENTA_URL = "https://github.com/yutkin/Lenta.Ru-News-Dataset/releases/download/v1.0/lenta-ru-news.csv.gz"
@@ -29,6 +31,40 @@ SPORT_WORDS = (
     "чемпион", "медаль", "олимпийск", "сборн", "стадион",
     "футболи", "хоккеи", "вратар", "болельщик", "трансфер", "турнир",
 )
+
+
+class _Text(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self.skip += 1
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style") and self.skip:
+            self.skip -= 1
+
+    def handle_data(self, data):
+        if not self.skip and data:
+            self.parts.append(data)
+
+
+def plain(raw):
+    """Текст статьи без тегов. В выгрузке RIA абзацы лежат в <p> и <strong>."""
+    raw = raw or ""
+    if "<" not in raw and "&" not in raw:
+        return " ".join(raw.split())
+    parser = _Text()
+    try:
+        parser.feed(raw)
+        parser.close()
+        text = " ".join(parser.parts)
+    except Exception:
+        text = html.unescape(re.sub(r"<[^>]+>", " ", raw))
+    return " ".join(text.split())
 
 
 def clip(text, width):
@@ -94,14 +130,14 @@ def read_lenta(dst, table, preview, counters):
         for record in csv.DictReader(src):
             if (record.get("topic") or "") != "Спорт":
                 continue
-            text = (record.get("text") or "").strip()
+            text = plain(record.get("text") or "")
             if len(text) < MIN_TEXT:
                 continue
             write_doc(
                 dst, table, preview, counters,
                 "lenta.ru",
                 record.get("url") or "",
-                record.get("title") or "",
+                plain(record.get("title") or ""),
                 text,
                 "Спорт",
                 record.get("tags") or "",
@@ -118,10 +154,10 @@ def read_ria(dst, table, preview, counters):
     with gzip.open(RIA_ARCHIVE, "rt", encoding="utf-8") as src:
         for raw in src:
             obj = json.loads(raw)
-            title = obj.get("title") or ""
+            title = plain(obj.get("title") or "")
             if not is_sport_title(title):
                 continue
-            text = (obj.get("text") or "").strip()
+            text = plain(obj.get("text") or "")
             if len(text) < MIN_TEXT:
                 continue
             # В RIA нет адреса. Собираем поисковую ссылку по заголовку.
