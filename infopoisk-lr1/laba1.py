@@ -1,16 +1,31 @@
 import csv
 import gzip
 import json
+import re
+import tarfile
 import urllib.request
 from pathlib import Path
 
-URL = "https://github.com/yutkin/Lenta.Ru-News-Dataset/releases/download/v1.0/lenta-ru-news.csv.gz"
-ARCHIVE = Path("lenta-ru-news.csv.gz")
+LENTA_URL = "https://github.com/yutkin/Lenta.Ru-News-Dataset/releases/download/v1.0/lenta-ru-news.csv.gz"
+GAZETA_URL = "https://github.com/IlyaGusev/gazeta/releases/download/2.0/gazeta_jsonl_v2.tar.gz"
+LENTA_ARCHIVE = Path("lenta-ru-news.csv.gz")
+GAZETA_ARCHIVE = Path("gazeta_jsonl_v2.tar.gz")
 OUT = Path("corpus.jsonl")
 STATS = Path("corpus_stats.json")
 TABLE = Path("documents_table.txt")
-TARGET = 50000
-PREVIEW = 30
+
+LENTA_LIMIT = 30000
+GAZETA_LIMIT = 25000
+MIN_TEXT = 200
+PREVIEW = 5
+
+# Только явные спортивные слова в заголовке: по тексту «матч» и «лига»
+# ловят слишком много неспортивных заметок.
+SPORT_WORDS = (
+    "спорт", "футбол", "хоккей", "баскетбол", "теннис", "волейбол",
+    "чемпионат", "олимпиад", "зенит", "спартак", "цска", "динамо",
+    "биатлон", "шайб", "биатлонист", "фигурист", "лыжник",
+)
 
 
 def clip(text, width):
@@ -20,79 +35,160 @@ def clip(text, width):
     return text[: width - 1] + "…"
 
 
-def row(num, words, title, url):
-    return f"{num:>6} | {words:>5} | {clip(title, 52):<52} | {clip(url, 48)}"
+def row(num, source, words, title, url):
+    return f"{num:>6} | {clip(source, 12):<12} | {words:>5} | {clip(title, 42):<42} | {clip(url, 42)}"
 
 
-if not ARCHIVE.exists():
-    print("Скачиваю архив Lenta.ru (~340 МБ)...")
-    urllib.request.urlretrieve(URL, ARCHIVE)
-    print("Скачано.")
+def download(url, path, label):
+    if path.exists():
+        print(f"{label}: архив уже есть, {path}")
+        return
+    print(f"Скачиваю {label}: {url}")
+    urllib.request.urlretrieve(url, path)
+    print(f"Скачано: {path}, {path.stat().st_size} байт")
 
-n = 0
-text_bytes = 0
-word_sum = 0
-preview = []
 
-header = row("№", "слов", "заголовок", "url")
-line = "-" * len(header)
+def is_sport_title(title):
+    low = (title or "").lower().replace("ё", "е")
+    tokens = re.findall(r"[a-zа-я0-9]+", low)
+    for token in tokens:
+        for word in SPORT_WORDS:
+            if token == word or token.startswith(word):
+                return True
+    return False
 
-with gzip.open(ARCHIVE, "rt", encoding="utf-8", newline="") as src, \
-        OUT.open("w", encoding="utf-8") as dst, \
-        TABLE.open("w", encoding="utf-8") as table:
-    table.write(header + "\n" + line + "\n")
-    for record in csv.DictReader(src):
-        if (record.get("topic") or "") != "Спорт":
-            continue
-        text = (record.get("text") or "").strip()
-        if len(text) < 200:
-            continue
-        words = text.split()
-        n += 1
-        text_bytes += len(text.encode("utf-8"))
-        word_sum += len(words)
-        title = record.get("title") or ""
-        url = record.get("url") or ""
-        dst.write(json.dumps({
-            "id": n,
-            "url": url,
-            "title": title,
-            "text": text,
-            "topic": "Спорт",
-            "tags": record.get("tags") or "",
-            "word_count": len(words),
-        }, ensure_ascii=False) + "\n")
-        table.write(row(n, len(words), title, url) + "\n")
-        if n <= PREVIEW:
-            preview.append((n, len(words), title, url))
-        if n % 10000 == 0:
-            print(f"сохранено {n}")
-        if n >= TARGET:
-            break
 
-raw = ARCHIVE.stat().st_size
-extracted = OUT.stat().st_size
-stats = {
-    "source": URL,
-    "topic": "Спорт",
-    "raw_bytes": raw,
-    "documents": n,
-    "extracted_text_bytes": text_bytes,
-    "corpus_file_bytes": extracted,
-    "avg_text_bytes": round(text_bytes / n, 1) if n else 0,
-    "avg_words": round(word_sum / n, 1) if n else 0,
-    "lang": "ru",
-    "encoding": "utf-8",
-}
-STATS.write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8")
+def write_doc(dst, table, preview, counters, source, url, title, text, topic, tags):
+    words = text.split()
+    n = counters["n"] + 1
+    counters["n"] = n
+    counters["text_bytes"] += len(text.encode("utf-8"))
+    counters["word_sum"] += len(words)
+    counters["by_source"][source] = counters["by_source"].get(source, 0) + 1
+    dst.write(json.dumps({
+        "id": n,
+        "source": source,
+        "url": url,
+        "title": title,
+        "text": text,
+        "topic": topic,
+        "tags": tags,
+        "word_count": len(words),
+    }, ensure_ascii=False) + "\n")
+    table.write(row(n, source, len(words), title, url) + "\n")
+    if counters["by_source"][source] <= PREVIEW:
+        preview.append((n, source, len(words), title, url))
+    if n % 10000 == 0:
+        print(f"сохранено {n}")
 
-print()
-print("Загруженные документы (первые", len(preview), "из", n, "):")
-print(header)
-print(line)
-for item in preview:
-    print(row(*item))
-print(line)
-print(f"Полная таблица всех {n} документов: {TABLE}")
-print()
-print(json.dumps(stats, ensure_ascii=False, indent=2))
+
+def read_lenta(dst, table, preview, counters):
+    taken = 0
+    with gzip.open(LENTA_ARCHIVE, "rt", encoding="utf-8", newline="") as src:
+        for record in csv.DictReader(src):
+            if (record.get("topic") or "") != "Спорт":
+                continue
+            text = (record.get("text") or "").strip()
+            if len(text) < MIN_TEXT:
+                continue
+            write_doc(
+                dst, table, preview, counters,
+                "lenta.ru",
+                record.get("url") or "",
+                record.get("title") or "",
+                text,
+                "Спорт",
+                record.get("tags") or "",
+            )
+            taken += 1
+            if taken >= LENTA_LIMIT:
+                break
+    print(f"lenta.ru: {taken}")
+    return taken
+
+
+def read_gazeta(dst, table, preview, counters):
+    taken = 0
+    with tarfile.open(GAZETA_ARCHIVE, "r:gz") as tar:
+        members = [m for m in tar if m.name.endswith(".jsonl")]
+        for member in members:
+            handle = tar.extractfile(member)
+            if handle is None:
+                continue
+            for raw in handle:
+                obj = json.loads(raw)
+                title = obj.get("title") or ""
+                if not is_sport_title(title):
+                    continue
+                text = (obj.get("text") or "").strip()
+                if len(text) < MIN_TEXT:
+                    continue
+                write_doc(
+                    dst, table, preview, counters,
+                    "gazeta.ru",
+                    obj.get("url") or "",
+                    title,
+                    text,
+                    "Спорт",
+                    "",
+                )
+                taken += 1
+                if taken >= GAZETA_LIMIT:
+                    break
+            if taken >= GAZETA_LIMIT:
+                break
+    print(f"gazeta.ru: {taken}")
+    return taken
+
+
+def main():
+    download(LENTA_URL, LENTA_ARCHIVE, "Lenta.ru")
+    download(GAZETA_URL, GAZETA_ARCHIVE, "Gazeta.ru")
+
+    counters = {"n": 0, "text_bytes": 0, "word_sum": 0, "by_source": {}}
+    preview = []
+    header = row("№", "источник", "слов", "заголовок", "url")
+    line = "-" * len(header)
+
+    with OUT.open("w", encoding="utf-8") as dst, TABLE.open("w", encoding="utf-8") as table:
+        table.write(header + "\n" + line + "\n")
+        read_lenta(dst, table, preview, counters)
+        read_gazeta(dst, table, preview, counters)
+
+    n = counters["n"]
+    raw = LENTA_ARCHIVE.stat().st_size + GAZETA_ARCHIVE.stat().st_size
+    stats = {
+        "sources": [
+            {"name": "lenta.ru", "url": LENTA_URL, "documents": counters["by_source"].get("lenta.ru", 0)},
+            {"name": "gazeta.ru", "url": GAZETA_URL, "documents": counters["by_source"].get("gazeta.ru", 0)},
+        ],
+        "topic": "Спорт",
+        "raw_bytes": raw,
+        "documents": n,
+        "extracted_text_bytes": counters["text_bytes"],
+        "corpus_file_bytes": OUT.stat().st_size,
+        "avg_text_bytes": round(counters["text_bytes"] / n, 1) if n else 0,
+        "avg_words": round(counters["word_sum"] / n, 1) if n else 0,
+        "lang": "ru",
+        "encoding": "utf-8",
+    }
+    STATS.write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    print()
+    print("По источникам:")
+    for item in stats["sources"]:
+        print(f"  {item['name']}: {item['documents']}")
+    print()
+    print("Первые документы каждого источника:")
+    print(header)
+    print(line)
+    for item in preview:
+        print(row(*item))
+    print(line)
+    print(f"Полная таблица всех {n} документов: {TABLE}")
+    print()
+    print(json.dumps(stats, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()
