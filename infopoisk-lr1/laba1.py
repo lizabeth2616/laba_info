@@ -2,26 +2,24 @@ import csv
 import gzip
 import json
 import re
-import tarfile
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 LENTA_URL = "https://github.com/yutkin/Lenta.Ru-News-Dataset/releases/download/v1.0/lenta-ru-news.csv.gz"
-GAZETA_URL = "https://github.com/IlyaGusev/gazeta/releases/download/2.0/gazeta_jsonl_v2.tar.gz"
+RIA_URL = "https://github.com/RossiyaSegodnya/ria_news_dataset/raw/master/ria.json.gz"
 LENTA_ARCHIVE = Path("lenta-ru-news.csv.gz")
-GAZETA_ARCHIVE = Path("gazeta_jsonl_v2.tar.gz")
+RIA_ARCHIVE = Path("ria.json.gz")
 OUT = Path("corpus.jsonl")
 STATS = Path("corpus_stats.json")
 TABLE = Path("documents_table.txt")
 
 LENTA_LIMIT = 30000
-GAZETA_LIMIT = 15000
+RIA_LIMIT = 15000
 MIN_TEXT = 200
 PREVIEW = 5
 
-# В Gazeta нет рубрики. Чистый признак спорта — /sport/ в адресе.
-# Таких статей в выгрузке около 12 800. Добор по заголовку — только если
-# адрес не из культуры, политики или бизнеса.
+# В RIA нет рубрики. Берём по спортивному слову в заголовке.
 SPORT_WORDS = (
     "спорт", "футбол", "хоккей", "баскетбол", "теннис", "волейбол",
     "чемпионат", "олимпиад", "зенит", "спартак", "цска", "динамо",
@@ -56,26 +54,13 @@ def tokens(text):
     return set(re.findall(r"[a-zа-я0-9]+", (text or "").lower().replace("ё", "е")))
 
 
-def sport_hits(toks):
-    n = 0
+def is_sport_title(title):
+    toks = tokens(title)
     for word in SPORT_WORDS:
         for tok in toks:
             if tok == word or tok.startswith(word):
-                n += 1
-                break
-    return n
-
-
-def is_sport(title, text, url):
-    # В Gazeta нет рубрики. Чистый признак спорта — /sport/ в адресе.
-    if "/sport/" in (url or "").lower():
-        return True
-    # Добираем по заголовку, но не из культуры, политики и бизнеса.
-    bad = ("/culture/", "/politics/", "/business/", "/social/", "/science/", "/tech/")
-    low = (url or "").lower()
-    if any(part in low for part in bad):
-        return False
-    return sport_hits(tokens(title)) >= 1
+                return True
+    return False
 
 
 def write_doc(dst, table, preview, counters, source, url, title, text, topic, tags):
@@ -127,47 +112,38 @@ def read_lenta(dst, table, preview, counters):
     return taken
 
 
-def read_gazeta(dst, table, preview, counters):
-    # Сначала все с /sport/ в адресе, потом добор по заголовку.
-    # Так первые документы Gazeta — спортивные, а не культура.
-    first = []
-    extra = []
-    with tarfile.open(GAZETA_ARCHIVE, "r:gz") as tar:
-        members = [m for m in tar if m.name.endswith(".jsonl")]
-        for member in members:
-            handle = tar.extractfile(member)
-            if handle is None:
-                continue
-            for raw in handle:
-                obj = json.loads(raw)
-                title = obj.get("title") or ""
-                text = (obj.get("text") or "").strip()
-                url = obj.get("url") or ""
-                if len(text) < MIN_TEXT:
-                    continue
-                if not is_sport(title, text, url):
-                    continue
-                item = (url, title, text)
-                if "/sport/" in url.lower():
-                    first.append(item)
-                else:
-                    extra.append(item)
+def read_ria(dst, table, preview, counters):
     taken = 0
-    for url, title, text in first + extra:
-        if taken >= GAZETA_LIMIT:
-            break
-        write_doc(
-            dst, table, preview, counters,
-            "gazeta.ru", url, title, text, "Спорт", "",
-        )
-        taken += 1
-    print(f"gazeta.ru: {taken} (из них с /sport/ в адресе: {len(first)})")
+    with gzip.open(RIA_ARCHIVE, "rt", encoding="utf-8") as src:
+        for raw in src:
+            obj = json.loads(raw)
+            title = obj.get("title") or ""
+            if not is_sport_title(title):
+                continue
+            text = (obj.get("text") or "").strip()
+            if len(text) < MIN_TEXT:
+                continue
+            # В RIA нет адреса. Собираем поисковую ссылку по заголовку.
+            url = "https://ria.ru/search/?query=" + urllib.parse.quote(title[:80])
+            write_doc(
+                dst, table, preview, counters,
+                "ria.ru",
+                url,
+                title,
+                text,
+                "Спорт",
+                "",
+            )
+            taken += 1
+            if taken >= RIA_LIMIT:
+                break
+    print(f"ria.ru: {taken}")
     return taken
 
 
 def main():
     download(LENTA_URL, LENTA_ARCHIVE, "Lenta.ru")
-    download(GAZETA_URL, GAZETA_ARCHIVE, "Gazeta.ru")
+    download(RIA_URL, RIA_ARCHIVE, "RIA.ru")
 
     counters = {"n": 0, "text_bytes": 0, "word_sum": 0, "by_source": {}}
     preview = []
@@ -177,14 +153,14 @@ def main():
     with OUT.open("w", encoding="utf-8") as dst, TABLE.open("w", encoding="utf-8") as table:
         table.write(header + "\n" + line + "\n")
         read_lenta(dst, table, preview, counters)
-        read_gazeta(dst, table, preview, counters)
+        read_ria(dst, table, preview, counters)
 
     n = counters["n"]
-    raw = LENTA_ARCHIVE.stat().st_size + GAZETA_ARCHIVE.stat().st_size
+    raw = LENTA_ARCHIVE.stat().st_size + RIA_ARCHIVE.stat().st_size
     stats = {
         "sources": [
             {"name": "lenta.ru", "url": LENTA_URL, "documents": counters["by_source"].get("lenta.ru", 0)},
-            {"name": "gazeta.ru", "url": GAZETA_URL, "documents": counters["by_source"].get("gazeta.ru", 0)},
+            {"name": "ria.ru", "url": RIA_URL, "documents": counters["by_source"].get("ria.ru", 0)},
         ],
         "topic": "Спорт",
         "raw_bytes": raw,
