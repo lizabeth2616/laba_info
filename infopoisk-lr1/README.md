@@ -3,7 +3,7 @@
 Русскоязычные спортивные новости из двух источников:
 
 - Lenta.ru, рубрика «Спорт», выгрузка [yutkin/Lenta.Ru-News-Dataset](https://github.com/yutkin/Lenta.Ru-News-Dataset);
-- RIA.ru (Россия Сегодня), спортивные заголовки из выгрузки [RossiyaSegodnya/ria_news_dataset](https://github.com/RossiyaSegodnya/ria_news_dataset).
+- RIA.ru (Россия Сегодня), спортивные заголовки из выгрузки [RossiyaSegodnya/ria_news_dataset](https://github.com/RossiyaSegodnya/ria_news_dataset). Второй источник заменил Gazeta.ru, чтобы гарантированно набрать 15 000 чистых спортивных статей.
 
 ## Запуск
 
